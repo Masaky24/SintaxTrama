@@ -95,6 +95,7 @@ InstallDir "${PLACEHOLDER_INSTALL_DIR}"
 VIProductVersion "${VERSIONWITHBUILD}"
 VIAddVersionKey "ProductName" "${PRODUCTNAME}"
 VIAddVersionKey "FileDescription" "${PRODUCTNAME}"
+VIAddVersionKey "CompanyName" "${MANUFACTURER}"
 VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
@@ -190,6 +191,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
 Var ReinstallPageCheck
+Var UpgradeInPlace
 Page custom PageReinstall PageLeaveReinstall
 
 ; Find a previous WiX installation and set $R6 to its uninstall registry key, or to "" if none.
@@ -222,6 +224,7 @@ Function FindWixInstall
 FunctionEnd
 
 Function PageReinstall
+  StrCpy $UpgradeInPlace 0
   ; Uninstall previous WiX installation if exists.
   Call FindWixInstall
   ${If} $R6 != ""
@@ -247,6 +250,9 @@ Function PageReinstall
 
   nsis_tauri_utils::SemverCompare "${VERSION}" $R0
   Pop $R0
+
+  Call DetectInPlaceUpgrade
+  ${IfThen} $UpgradeInPlace = 1 ${|} Abort ${|} ; existing NSIS install, continue in place
 
   ; Read the install choice header through $R5 so a custom language file that only
   ; defines the misspelled `choowHowToInstall` still shows its own text
@@ -321,6 +327,35 @@ Function PageReinstall
     nsDialogs::Show
   ${EndIf}
 FunctionEnd
+Function DetectInPlaceUpgrade
+  ${If} $WixMode = 1
+  ${OrIf} $R0 != 1
+    Return
+  ${EndIf}
+
+  ReadRegStr $R8 SHCTX "${UNINSTKEY}" "DisplayVersion"
+  ReadRegStr $R9 SHCTX "${UNINSTKEY}" "Publisher"
+  ${If} $R8 == ""
+  ${OrIf} $R9 != "${MANUFACTURER}"
+    Return
+  ${EndIf}
+
+  ReadRegStr $R8 SHCTX "${MANUPRODUCTKEY}" ""
+  ${If} $R8 == ""
+  ${OrIf} $R8 != $INSTDIR
+    Return
+  ${EndIf}
+
+  ReadRegStr $R9 SHCTX "${UNINSTKEY}" "MainBinaryName"
+  ${If} $R9 == "${MAINBINARYNAME}.exe"
+  ${OrIf} $R9 == "${PREVIOUS_EXE}"
+    ${If} ${FileExists} "$INSTDIR\$R9"
+    ${AndIf} ${FileExists} "$INSTDIR\uninstall.exe"
+      StrCpy $UpgradeInPlace 1
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 Function PageReinstallUpdateSelection
   ${NSD_GetState} $R2 $R1
   ${If} $R1 == ${BST_CHECKED}
@@ -416,7 +451,7 @@ Function PageLeaveReinstall
 FunctionEnd
 
 ; 5. Choose install directory page
-!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipDirectoryForUpgrade
 !insertmacro MUI_PAGE_DIRECTORY
 
 ; 6. Start menu shortcut page
@@ -983,6 +1018,12 @@ FunctionEnd
 
 Function SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
+FunctionEnd
+Function SkipDirectoryForUpgrade
+  ${If} $UpgradeInPlace = 1
+  ${OrIf} $PassiveMode = 1
+    Abort
+  ${EndIf}
 FunctionEnd
 Function un.SkipIfPassive
   ${IfThen} $PassiveMode = 1  ${|} Abort ${|}
