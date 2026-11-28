@@ -4,8 +4,9 @@ import { listen } from '@tauri-apps/api/event';
 import type { EditorHandle } from './editor/engine';
 import { forgetEditor } from './editor/cache';
 import { Workspace } from './domain/workspace';
-import { dirty, type Entry, type Invoke } from './domain/types';
+import { dirty, type Invoke } from './domain/types';
 import { bridge, native } from './platform/bridge';
+import { FileExplorer, ExplorerSeparator, pathTitle } from './components/FileExplorer';
 import { Settings } from './components/Settings';
 import { Proofreading } from './components/Proofreading';
 import { defaultShortcuts, keySignature, loadShortcuts, shortcutAction, shortcutLabel, wasDefaultShortcut } from './domain/shortcuts';
@@ -48,7 +49,6 @@ export default function App({ store = workspace, invoke = bridge, desktop = nati
   const [ignored, setIgnored] = useState<string[]>(() => { try { const values = JSON.parse(preference('ignoredWords', '[]')); return Array.isArray(values) ? values.filter(v => typeof v === 'string').slice(0, 5000) : []; } catch { return []; } });
   const [blockType, setBlockType] = useState('normal');
   const [cursor, setCursor] = useState([1, 1]); const [stats, setStats] = useState({ words: 0, characters: 0 });
-  const [expanded, setExpanded] = useState<Record<string, Entry[]>>({}); const [folderError, setFolderError] = useState<string | null>(null);
   const initialized = useRef(false); const closing = useRef(false);
   const previousTabs = useRef<string[]>([]);
   const close = async (id: string) => { await store.close(id); if (!store.snapshot().tabs.some(t => t.id === id)) forgetEditor(id); };
@@ -155,15 +155,6 @@ export default function App({ store = workspace, invoke = bridge, desktop = nati
     catch (error) { fontsLoaded.current = false; setFontError(String(error)); }
   }
   const windowAction = (action: 'minimize' | 'toggleMaximize' | 'close') => { if (desktop) void getCurrentWindow()[action]().catch(error => console.error(error)); };
-  async function expand(entry: Entry) {
-    if (expanded[entry.path]) { setExpanded(old => { const next = { ...old }; delete next[entry.path]; return next; }); return; }
-    try { const entries = await invoke<Entry[]>('list_folder', { path: entry.path }); setExpanded(old => ({ ...old, [entry.path]: entries })); setFolderError(null); }
-    catch (error) { setFolderError(String(error)); }
-  }
-  const tree = (entries: Entry[], level = 0): React.ReactNode => entries.map(entry => <div key={entry.path}>
-    <button className="tree-row" style={{ paddingLeft: 12 + level * 13 }} title={entry.path} onClick={() => entry.directory ? void expand(entry) : void store.open(entry.path)}>{entry.directory ? expanded[entry.path] ? '▾' : '▸' : '▤'} <span>{entry.title}</span></button>
-    {entry.directory && expanded[entry.path] && tree(expanded[entry.path], level + 1)}
-  </div>);
   return <div className="app-shell">
     <header className="topbar" data-tauri-drag-region>
       <div className="brand"><img className="app-logo" src="/pliegra-symbol.png" alt=""/><strong>SintaxTrama</strong></div>
@@ -197,13 +188,18 @@ export default function App({ store = workspace, invoke = bridge, desktop = nati
     {!desktop && <div className="notice">Vista web de la interfaz. Las operaciones de archivos requieren la aplicación de escritorio Tauri.</div>}
     {(state.error || state.notice) && <div className={state.error ? 'notice error' : 'notice'} role={state.error ? 'alert' : 'status'}><span>{state.error ?? state.notice}</span><button aria-label="Cerrar aviso" onClick={store.dismiss}>×</button></div>}
     <div className="workspace">
-      <aside className="explorer" aria-label="Explorador de documentos">
+      <aside id="file-explorer" className="explorer" aria-label="Explorador de documentos">
         <div className="section-heading">EXPLORADOR<button title="Abrir carpeta" aria-label="Abrir carpeta" onClick={() => void store.openFolder()}>＋</button></div>
         <button className="folder-open" onClick={() => void store.openFolder()}>▱ Abrir carpeta…</button>
         <h2>CARPETAS</h2>
         {!state.folders.length && <p className="muted empty-list">Ninguna carpeta abierta</p>}
-        {state.folders.map(folder => <div className="folder-tree" key={folder.path}><div className="folder-heading"><button title={folder.path} onClick={() => void expand({ path: folder.path, title: '', directory: true })}>{expanded[folder.path] ? '▾' : '▸'} {folder.path.split(/[\\/]/).pop()}</button><button aria-label={`Cerrar carpeta ${folder.path.split(/[\\/]/).pop()}`} onClick={() => void store.removeFolder(folder.path)}>×</button></div>{expanded[folder.path] && tree(expanded[folder.path], 1)}</div>)}
-        {folderError && <p role="alert" className="small-error">{folderError}</p>}
+        {state.folders.map(folder => <FileExplorer key={folder.path} root={folder.path} activePath={doc?.path} store={store} invoke={invoke}/>)}
+        {state.folderRecents.length > 0 && <details className="recent-folders">
+          <summary>Carpetas recientes</summary>
+          {state.folderRecents.map(path => <button className="recent-row" key={path} title={path} onClick={e => {
+            e.currentTarget.closest('details')?.removeAttribute('open'); void store.openFolder(path);
+          }}>{pathTitle(path)}</button>)}
+        </details>}
         <h2>DOCUMENTOS ABIERTOS</h2>
         {!state.tabs.length && <p className="muted empty-list">Ningún documento abierto</p>}
         {state.tabs.map(tab => <button className={`document-row ${tab.id === doc?.id ? 'selected' : ''}`} key={tab.id} title={tab.path ?? tab.title} onClick={() => store.activate(tab.id)}><span>▤ {tab.title}</span><span>{dirty(tab) ? '●' : ''}</span></button>)}
@@ -211,6 +207,7 @@ export default function App({ store = workspace, invoke = bridge, desktop = nati
         {!state.recents.length && <p className="muted empty-list">Sin archivos recientes</p>}
         {state.recents.map(recent => <button className="recent-row" key={recent.path} title={recent.path} onClick={() => void store.open(recent.path)}><span>{recent.title}</span><small>{recent.path.replace(/\\/g, '/').split('/').slice(-2, -1)[0]}</small></button>)}
       </aside>
+      <ExplorerSeparator/>
       <main className="document-area">
         <div className="document-toolbar"><div className="tabs" role="tablist" aria-label="Documentos abiertos">{state.tabs.map(tab => <div className={`tab ${tab.id === doc?.id ? 'active' : ''}`} key={tab.id}><button role="tab" aria-selected={tab.id === doc?.id} onClick={() => store.activate(tab.id)}>{tab.title}{dirty(tab) && <span className="dirty-dot"> ●</span>}</button><button aria-label={`Cerrar ${tab.title}`} onClick={() => void close(tab.id)}>×</button></div>)}</div>{mode === 'novel' && <div className="page-zoom" aria-label="Zoom de la hoja"><button aria-label="Alejar hoja" title={`Alejar hoja (${shortcutText('zoomDecrease')})`} disabled={pageZoom <= 50} onClick={() => setPageZoom(n => Math.max(50, n - 10))}>−</button><button aria-label="Restablecer zoom" title="Restablecer zoom de la hoja" onClick={() => setPageZoom(100)}>{pageZoom}%</button><button aria-label="Acercar hoja" title={`Acercar hoja (${shortcutText('zoomIncrease')})`} disabled={pageZoom >= 200} onClick={() => setPageZoom(n => Math.min(200, n + 10))}>+</button></div>}<div className="mode-switch" aria-label="Modo de edición"><button aria-pressed={mode === 'novel'} onClick={() => setMode('novel')}>Escritura</button><button aria-pressed={mode === 'markdown'} onClick={() => setMode('markdown')}>Markdown</button></div></div>
         {doc?.external && <div className="external-banner" role="alert"><span>El archivo cambió o no está disponible en el disco.</span><button onClick={() => void store.reload()}>Recargar…</button><button onClick={() => void store.save(true)}>Guardar copia…</button></div>}
@@ -239,7 +236,7 @@ export default function App({ store = workspace, invoke = bridge, desktop = nati
         {proofreading && <Proofreading doc={doc} invoke={invoke} editor={editor} ignored={ignored} correctionKey={shortcutText('correct')} undoKey={shortcutText('undo')} onIgnore={word => setIgnored(values => [...new Set([...values, word.toLocaleLowerCase('es')])].slice(-5000))}/>}</>}
       </aside>
     </div>
-    <footer className="statusbar" role="status"><span className={doc?.recovery === 'error' ? 'status-error' : ''}>{state.busy ? 'Operación en curso…' : doc?.metadataPending ? 'Guardado con advertencias' : doc ? doc.recovery === 'saved' ? '● Recuperación guardada' : dirty(doc) ? '● Modificado' : 'Guardado' : 'Listo'}</span><div><span>{stats.words} palabras</span><span>{stats.characters} caracteres</span><span>{doc?.format.encoding ?? 'UTF-8'}</span><span>{doc?.format.eol ?? 'CRLF'}</span><span>Ln {cursor[0]}, Col {cursor[1]}</span></div></footer>
+    <footer className="statusbar" role="status"><span className={doc?.recovery === 'error' ? 'status-error' : ''}>{state.busy ? 'Operación en curso…' : doc?.metadataPending ? 'Guardado con advertencias' : doc ? doc.recovery === 'error' ? '● Recuperación pendiente por error' : doc.recovery === 'saved' ? '● Recuperación guardada' : dirty(doc) ? '● Modificado' : 'Guardado' : 'Listo'}</span><div><span>{stats.words} palabras</span><span>{stats.characters} caracteres</span><span>{doc?.format.encoding ?? 'UTF-8'}</span><span>{doc?.format.eol ?? 'CRLF'}</span><span>Ln {cursor[0]}, Col {cursor[1]}</span></div></footer>
     {settings && <Settings onClose={() => setSettings(false)} theme={theme} setTheme={setTheme} autosave={autosave} setAutosave={setAutosave} showSpaces={showSpaces} setShowSpaces={setShowSpaces} ignored={ignored.length} clearIgnored={() => setIgnored([])} proofreading={proofreading} setProofreading={setProofreading} shortcuts={shortcuts} setShortcuts={setShortcuts}/>}
   </div>;
 }

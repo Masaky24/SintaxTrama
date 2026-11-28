@@ -22,3 +22,39 @@
 .topbar{height:46px;gap:12px;padding-right:0;user-select:none}.topbar .brand{pointer-events:none}.top-actions{margin-left:auto}.settings-button{font-size:12px}.window-controls{display:flex;height:100%;margin-left:2px}.window-controls button{border-radius:0;width:38px;padding:0;font-size:17px}.window-controls button:last-child:hover{background:#a63248;color:#fff}.folder-heading{display:flex;align-items:center;margin:8px 0}.folder-heading>button:first-child{font-size:12px;text-align:left;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.folder-heading>button:last-child{padding:4px 6px;color:var(--muted)}.folder-tree{margin-bottom:8px}.technical-tools{grid-template-columns:repeat(3,1fr);margin-bottom:14px}.size-tools button{font-size:14px}.wide-button{width:100%;border:1px solid var(--border);background:var(--raised);font-size:12px}.quick-note{display:block;width:100%;min-height:86px;resize:vertical;border:1px solid var(--border);border-radius:5px;background:var(--raised);color:var(--text);font:12px/1.6 'Segoe UI',sans-serif;padding:9px}.quick-note:focus-visible{outline:2px solid var(--accent)}.panel-hint{font-size:11px;line-height:1.6;color:var(--muted);overflow-wrap:anywhere}.correction{border:1px solid var(--border);border-radius:5px;padding:8px;margin:9px 0;font-size:11px;overflow-wrap:anywhere}.correction p{color:var(--muted);line-height:1.5}.correction button{font-size:11px;color:var(--accent);border:1px solid var(--border);margin:3px 4px 0 0;padding:4px 6px}.spelling-error{text-decoration:underline wavy #d36376;text-decoration-skip-ink:none;text-underline-offset:3px}.markdown .cm-scroller{font-family:var(--technical-font,Consolas),monospace!important}
 .settings-dialog{color:var(--text);background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:0;width:min(780px,calc(100vw - 48px));max-height:calc(100dvh - 40px);box-shadow:0 20px 80px #0007}.settings-dialog::backdrop{background:#0007}.settings-dialog>header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--border);padding:12px 20px}.settings-dialog h1{font-size:16px;margin:0}.settings-dialog>header button{font-size:22px;padding:0 8px}.settings-body{display:grid;grid-template-columns:145px minmax(0,1fr);min-height:310px;max-height:calc(100dvh - 170px);overflow:auto}.settings-body nav{padding:18px 12px;border-right:1px solid var(--border)}.settings-body nav button{display:block;width:100%;text-align:left;font-size:12px;margin-bottom:5px}.settings-fields{padding:14px 24px;font-size:13px;line-height:1.6}.settings-fields label{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:12px 0;border-bottom:1px solid var(--border)}.settings-fields select{max-width:210px;background:var(--raised);color:var(--text);padding:7px;border:1px solid var(--border);border-radius:5px;font:12px 'Segoe UI',sans-serif}.settings-fields p{font-size:12px;color:var(--muted);line-height:1.7}.settings-fields input{accent-color:var(--accent)}.settings-dialog>footer{border-top:1px solid var(--border);padding:10px 20px;text-align:right}.settings-dialog>footer button{border:1px solid var(--border);background:var(--raised)}.shortcut-list>div{display:flex;justify-content:space-between;gap:15px;padding:5px 0;font-size:12px}.shortcut-list dd{text-align:right}.settings-dialog button:focus-visible,.settings-dialog select:focus-visible{outline:2px solid var(--accent)}
 @media(max-width:900px){.settings-button span{display:none}.window-controls button{width:31px}.topbar{gap:6px}.top-actions{gap:3px}.top-actions .separator{margin:0 3px}.top-actions>button{font-size:11px}.settings-fields{padding:10px 16px}}
+.workspace.workspace {
+  --explorer-default: 224px;
+  grid-template-columns: clamp(150px, var(--explorer-width, var(--explorer-default)), max(150px, min(420px, 100% - 540px))) minmax(0, 1fr) 224px;
+  position: relative;
+}
+.explorer-separator {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(clamp(150px, var(--explorer-width, var(--explorer-default)), max(150px, min(420px, 100% - 540px))) - 3px);
+  width: 6px;
+  cursor: col-resize;
+  touch-action: pan-y;
+  z-index: 2;
+}
+.explorer-separator:hover, .explorer-separator:focus-visible { background: var(--accent); }
+.explorer-tools { display: flex; align-items: start; gap: 5px; margin: 0 0 6px; }
+.explorer-actions { flex: 1; min-width: 0; }
+.explorer-actions summary, .recent-folders summary { padding: 4px 2px; cursor: pointer; }
+.explorer-action-list, .explorer-form { display: grid; gap: 4px; margin: 4px 0; }
+.explorer-action-list button { text-align: start; white-space: normal; }
+.explorer-filter { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); margin-block: 6px; }
+.explorer-form input { width: 100%; min-width: 0; }
+.explorer-form button + button { margin-inline-start: 4px; }
+.explorer .folder-tree .tree-row { display: flex; align-items: center; gap: 5px; white-space: nowrap; cursor: default; }
+.explorer .folder-tree .tree-row > span:nth-child(2) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.explorer .tree-row.explorer-selected { background: var(--raised); }
+.explorer .tree-row.explorer-active { box-shadow: inset 2px 0 var(--accent); color: var(--accent); }
+.explorer .tree-row.explorer-unsupported { color: var(--muted); }
+.explorer .tree-row:focus-visible, .explorer-separator:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.explorer .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 1100px) {
+  .workspace.workspace { --explorer-default: 190px; grid-template-columns: clamp(150px, var(--explorer-width, var(--explorer-default)), max(150px, min(420px, 100% - 540px))) minmax(0, 1fr) 190px; }
+}
+@media (max-width: 900px) {
+  .workspace.workspace { --explorer-default: 164px; grid-template-columns: clamp(150px, var(--explorer-width, var(--explorer-default)), max(150px, min(420px, 100% - 540px))) minmax(0, 1fr) 166px; }
+}
