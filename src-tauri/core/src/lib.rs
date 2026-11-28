@@ -1,4 +1,6 @@
 pub mod format;
+mod explorer;
+pub use explorer::{DirectoryListing, CopyOutcome, FolderState, PathChange, supports_document, WRITING_EXTENSIONS, FUTURE_CODE_EXTENSIONS};
 pub mod plain_text;
 mod storage;
 
@@ -47,7 +49,7 @@ pub struct Recent { pub path: PathBuf, pub title: String }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Entry { pub path: PathBuf, pub title: String, pub directory: bool }
+pub struct Entry { pub path: PathBuf, pub title: String, pub directory: bool, pub editable: bool }
 
 pub struct Workspace {
     pub documents: HashMap<String, Document>,
@@ -56,11 +58,12 @@ pub struct Workspace {
     roots: Vec<PathBuf>,
     note_bindings: Vec<NoteBinding>,
     note_index_error: Option<String>,
+    closed_recoveries: HashMap<String, String>,
     _lock: File,
 }
 
 fn supported(path: &Path) -> bool {
-    path.extension().and_then(|s| s.to_str()).map(|s| matches!(s.to_lowercase().as_str(), "md" | "txt")).unwrap_or(false)
+    supports_document(path)
 }
 fn title(path: &Path) -> String { path.file_name().unwrap_or_default().to_string_lossy().into_owned() }
 #[cfg(windows)]
@@ -121,7 +124,7 @@ impl Workspace {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
             Err(error) => (Vec::new(), Some(format!("No se pudo abrir el indice de notas: {error}. Se conservo; las recuperaciones siguen disponibles."))),
         };
-        Ok(Self { documents: HashMap::new(), recents, data, roots, note_bindings, note_index_error, _lock: lock })
+        Ok(Self { documents: HashMap::new(), recents, data, roots, note_bindings, note_index_error, closed_recoveries: HashMap::new(), _lock: lock })
     }
 
     pub fn restore(&mut self) -> Result<Vec<Document>, String> {
@@ -137,15 +140,8 @@ impl Workspace {
         let mut docs = Vec::new();
         let mut unreadable_note = false;
         for id in ids {
-            let mut restored = None;
-            for path in self.recovery_paths(&id)? {
-                if !path.exists() { continue; }
-                let parsed = storage::read_limited(&path, storage::MAX_BYTES * 12 + 65536).and_then(|b| serde_json::from_slice::<Document>(&b).map_err(|e| e.to_string()));
-                match parsed {
-                    Ok(doc) if doc.id == id && (doc.note_id.is_empty() || Uuid::parse_str(&doc.note_id).is_ok()) => { restored = Some(doc); break; },
-                    _ => { corrupt = true; }
-                }
-            }
+            let (restored, unreadable) = self.read_recovery(&id)?;
+            corrupt |= unreadable;
             let Some(mut doc) = restored else { continue; };
             if doc.note_id.is_empty() {
                 doc.note_id = doc.path.as_ref().and_then(|path| self.note_bindings.iter().find(|b| same_path(&b.path, path))).map(|b| b.id.clone()).unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -162,6 +158,22 @@ impl Workspace {
         if corrupt { return Err("Hay una recuperación ilegible en recovery. Se conservó sin modificar; las versiones rotativas válidas siguen disponibles.".into()); }
         if unreadable_note { return Err("No se pudieron leer algunas notas locales. Se conservó la nota de recuperación; revise ambas copias antes de guardar.".into()); }
         Ok(docs)
+    }
+
+    fn read_recovery(&self, id: &str) -> Result<(Option<Document>, bool), String> {
+        let mut unreadable = false;
+        for path in self.recovery_paths(id)? {
+            if !path.exists() { continue; }
+            let parsed = storage::read_limited(&path, storage::MAX_BYTES * 12 + 65536)
+                .and_then(|bytes| serde_json::from_slice::<Document>(&bytes).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(doc) if doc.id == id && (doc.note_id.is_empty() || Uuid::parse_str(&doc.note_id).is_ok()) => {
+                    return Ok((Some(doc), unreadable));
+                }
+                _ => unreadable = true,
+            }
+        }
+        Ok((None, unreadable))
     }
 
     pub fn create(&mut self) -> Document {
@@ -192,6 +204,27 @@ impl Workspace {
             }
             self.documents.insert(existing.id.clone(), existing.clone());
             return Ok(existing);
+        }
+        if let Some(id) = self.closed_recoveries.get(&note_id).cloned() {
+            let (saved, unreadable) = self.read_recovery(&id)?;
+            if let Some(mut recovered) = saved {
+                recovered.note_id = note_id.clone();
+                recovered.title = title(&path);
+                recovered.path = Some(path.clone());
+                recovered.recovered = true;
+                if note.revision >= recovered.note_revision {
+                    recovered.note = note.text;
+                    recovered.note_revision = note.revision;
+                }
+                self.remember(&path)?;
+                self.closed_recoveries.remove(&note_id);
+                self.documents.insert(id, recovered.clone());
+                return Ok(recovered);
+            }
+            if unreadable {
+                return Err("La recuperación anterior está bloqueada o es ilegible. Se conservó. Vuelva a abrir el documento cuando esté disponible.".into());
+            }
+            self.closed_recoveries.remove(&note_id);
         }
         let doc = Document { id: Uuid::new_v4().to_string(), title: title(&path), path: Some(path.clone()), base_text: text.clone(), text, disk_hash: Some(storage::hash(&bytes)), format, recovered: false, note: note.text, metadata_pending: false, note_read_failed: false, note_revision: note.revision, note_id };
         self.remember(&path)?;
@@ -332,6 +365,13 @@ impl Workspace {
         self.documents.remove(id); Ok(())
     }
 
+    pub fn close_preserving_recovery(&mut self, id: &str) -> Result<(), String> {
+        let doc = self.documents.remove(id).ok_or("Documento cerrado")?;
+        // Reopening in this session must reuse the retained draft's identity.
+        if doc.path.is_some() { self.closed_recoveries.insert(doc.note_id, doc.id); }
+        Ok(())
+    }
+
     pub fn export_copy(&mut self, id: &str, text: String, target: PathBuf, expected: Option<String>) -> Result<PathBuf, String> {
         self.checkpoint(id, text.clone())?;
         if !supported(&target) { return Err("La copia debe terminar en .md o .txt.".into()); }
@@ -455,7 +495,7 @@ impl Workspace {
             let entry = entry.map_err(|e| e.to_string())?;
             let kind = entry.file_type().map_err(|e| e.to_string())?;
             if !kind.is_symlink() && (kind.is_dir() || supported(&entry.path())) {
-                entries.push(Entry { path: entry.path(), title: entry.file_name().to_string_lossy().into_owned(), directory: kind.is_dir() });
+                entries.push(Entry { path: entry.path(), title: entry.file_name().to_string_lossy().into_owned(), directory: kind.is_dir(), editable: !kind.is_dir() });
             }
             if entries.len() > 2000 { return Err("La carpeta contiene más de 2000 entradas; abra una subcarpeta.".into()); }
         }
