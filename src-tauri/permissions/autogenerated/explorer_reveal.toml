@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-explorer-reveal"
+description = "Enables the explorer_reveal command without any pre-configured scope."
+commands.allow = ["explorer_reveal"]
+
+[[permission]]
+identifier = "deny-explorer-reveal"
+description = "Denies the explorer_reveal command without any pre-configured scope."
+commands.deny = ["explorer_reveal"]

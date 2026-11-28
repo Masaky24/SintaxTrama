@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-explorer-remove"
+description = "Enables the explorer_remove command without any pre-configured scope."
+commands.allow = ["explorer_remove"]
+
+[[permission]]
+identifier = "deny-explorer-remove"
+description = "Denies the explorer_remove command without any pre-configured scope."
+commands.deny = ["explorer_remove"]
