@@ -14,6 +14,7 @@ Desde **0.1.7**, el ejecutable de Windows se llama `SintaxTrama.exe`. El instala
 
 - Abrir, editar y guardar MD/TXT; Guardar como; exportar Markdown a TXT mediante un parser estructurado. Exportar MD conserva la fuente; TXT a TXT conserva caracteres literales.
 - Explorador de carpetas, pestañas y últimos abiertos. Conserva selección, desplazamiento e historial de deshacer al cambiar de pestaña.
+- La [guía del explorador](docs/EXPLORADOR.md) explica las operaciones de archivos, el teclado y los límites del árbol.
 - **Markdown:** números de línea, plegado, búsqueda/reemplazo, expresiones regulares, sangría y ajuste de líneas junto a Deshacer/Rehacer.
 - **Escritura:** presentación de lectura que oculta marcas comunes de Markdown. Fuente, tamaño del cuerpo, escala de títulos y zoom de hoja independientes. No es todavía un editor visual completo como Milkdown.
 - Notas por documento, ortografía de Windows en español y reglas gramaticales básicas. Seleccionar un error subrayado y pulsar Tab acepta la primera propuesta; Ctrl+Z deshace. Revisar siempre las sugerencias de nombres y contexto.

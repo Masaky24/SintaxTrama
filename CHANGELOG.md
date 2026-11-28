@@ -1,5 +1,11 @@
 # Registro de cambios
 
+## 0.1.8 — Explorador de archivos y carpetas
+
+- Una carpeta raíz activa y hasta 15 recientes. Los recientes abren el selector nativo para renovar la autorización.
+- Árbol bajo demanda, filtro para otros archivos, navegación por teclado, doble clic, resaltado del activo y panel ajustable.
+- Creación, copia, renombrado y envío a Papelera con confirmación. El renombrado actualiza las pestañas, notas y recuperación sin sustituir el contenido pendiente.
+
 ## 0.1.7 — Nombre del proceso en Windows
 
 - Windows ejecuta `SintaxTrama.exe`. El instalador actualiza los accesos directos y las asociaciones anteriores sin cambiar la elección de aplicación predeterminada.
