@@ -163,7 +163,32 @@ test('Markdown quick tools, wrap, per-file notes and compact settings', async ({
 test('folder catalog and recent files remain distinct', async ({ page }) => {
   await page.goto('/tests/fixture.html'); await page.getByRole('button', { name: 'Abrir carpeta…', exact: false }).last().click();
   await expect(page.getByRole('heading', { name: 'CARPETAS', exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '▸ Novela', exact: true }).click(); await expect(page.locator('.folder-tree .tree-row')).toContainText('Prólogo.md');
+  await expect(page.getByRole('treeitem', { name: 'Prólogo.md' })).toBeVisible();
   await page.getByRole('button', { name: 'Cerrar carpeta Novela' }).click(); await expect(page.locator('.folder-tree')).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'ÚLTIMOS ABIERTOS', exact: true })).toBeVisible();
+});
+
+test('explorer opens nested files by keyboard, filters unsupported and resizes', async ({ page }) => {
+  await page.goto('/tests/fixture.html');
+  await page.getByRole('button', { name: 'Abrir carpeta…', exact: false }).last().click();
+  const chapters = page.getByRole('treeitem', { name: 'Capítulos' });
+  await expect(page.getByRole('treeitem', { name: 'Final.txt' })).toHaveCount(0);
+  await chapters.focus(); await page.keyboard.press('ArrowRight');
+  const act = page.getByRole('treeitem', { name: 'Acto' });
+  await expect(act).toBeVisible(); await act.focus(); await page.keyboard.press('ArrowRight');
+  const final = page.getByRole('treeitem', { name: 'Final.txt' });
+  await expect(final).toBeVisible();
+  await final.click(); await expect(page.getByRole('tab', { name: /Final.txt/ })).toHaveCount(0);
+  await final.press('Enter'); await expect(page.getByRole('tab', { name: /Final.txt/ })).toBeVisible();
+  await expect(final).toHaveAttribute('aria-current', 'true');
+  await chapters.press('ArrowLeft'); await expect(final).toHaveCount(0);
+  await chapters.press('ArrowRight'); await expect(final).toBeVisible();
+  const unsupported = page.getByRole('treeitem', { name: /datos.json/ });
+  await expect(unsupported).toHaveCount(0);
+  await page.getByLabel('Mostrar otros archivos').check();
+  await unsupported.dblclick(); await expect(page.getByRole('tab', { name: /datos.json/ })).toHaveCount(0);
+  const panel = page.getByRole('complementary', { name: 'Explorador de documentos' });
+  const width = (await panel.boundingBox())!.width;
+  await page.getByRole('separator', { name: 'Cambiar ancho del explorador' }).press('ArrowRight');
+  expect((await panel.boundingBox())!.width).toBeGreaterThan(width);
 });
