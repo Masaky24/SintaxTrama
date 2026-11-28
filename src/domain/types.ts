@@ -11,8 +11,11 @@ export interface Document {
 export interface SaveOutcome { document: Document; warnings: string[] }
 export interface Tab extends Document { external: boolean; notePending?: boolean; revision?: number; recovery: 'pending' | 'saved' | 'error' | 'none' }
 export interface Recent { path: string; title: string }
-export interface Entry { path: string; title: string; directory: boolean }
+export interface Entry { path: string; title: string; directory: boolean; editable: boolean }
 export interface Folder { path: string; entries: Entry[] }
+export interface FolderState { roots: string[]; recents: string[] }
+export interface DirectoryListing { entries: Entry[]; truncated: boolean }
+export interface PathChange { from: string; to: string; documents: Pick<Document, 'id' | 'path' | 'title'>[]; folders: FolderState; warnings: string[] }
 export type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 export const dirty = (doc: Document) => doc.text !== doc.baseText;
 

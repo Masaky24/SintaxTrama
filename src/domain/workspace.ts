@@ -1,12 +1,17 @@
-import { dirty, type Document, type Tab, type Invoke, type Recent, type Folder, type SaveOutcome } from './types';
+import { dirty, type Document, type Tab, type Invoke, type Recent, type Folder, type FolderState, type PathChange, type SaveOutcome } from './types';
 
-export interface Snapshot { tabs: Tab[]; activeId: string | null; recents: Recent[]; folder: Folder | null; folders: Folder[]; error: string | null; notice: string | null; ready: boolean; busy: boolean }
+function needsCloseConfirmation(tab: Tab) {
+  return dirty(tab) || tab.recovered || tab.metadataPending || tab.notePending || (!tab.path && !!tab.note);
+}
+
+export interface Snapshot { tabs: Tab[]; activeId: string | null; recents: Recent[]; folder: Folder | null; folders: Folder[]; folderRecents: string[]; error: string | null; notice: string | null; ready: boolean; busy: boolean }
 
 export class Workspace {
-  private value: Snapshot = { tabs: [], activeId: null, recents: [], folder: null, folders: [], error: null, notice: null, ready: false, busy: false };
+  private value: Snapshot = { tabs: [], activeId: null, recents: [], folder: null, folders: [], folderRecents: [], error: null, notice: null, ready: false, busy: false };
   private listeners = new Set<() => void>();
   private tail: Promise<unknown> = Promise.resolve();
   private checkpointJob: Promise<unknown> | null = null;
+  private queuedExternalCheck: Promise<void | undefined> | null = null;
   private autosaveJob: Promise<unknown> | null = null;
   private failedAutosaves = new Map<string, string>();
   constructor(private invoke: Invoke) {}
@@ -52,8 +57,9 @@ export class Workspace {
   }
   async initialize() {
     await this.report(() => this.serial(async () => {
-      const result = await this.invoke<{ documents: Document[]; recents: Recent[]; folders?: Folder[]; warning: string | null }>('bootstrap');
-      this.patch({ folders: result.folders ?? [] });
+      const result = await this.invoke<{ documents: Document[]; recents: Recent[]; folders?: Folder[]; folder_recents?: string[]; warning: string | null }>('bootstrap');
+      const folders = result.folders ?? [];
+      this.patch({ folders, folder: folders[0] ?? null, folderRecents: result.folder_recents ?? [] });
       this.patch({ recents: result.recents, error: result.warning }); result.documents.forEach(d => this.accept(d));
       if (result.documents.some(d => d.recovered)) this.patch({ notice: 'Se recuperaron documentos de la sesión anterior. Revísalos antes de guardar.' });
       this.patch({ ready: true });
@@ -65,8 +71,9 @@ export class Workspace {
     if (result.warning) this.patch({ error: result.warning });
   }));
   exportCopy = () => this.report(() => this.serial(async () => {
-    const tab = this.value.activeId && this.tab(this.value.activeId); if (!tab) return;
-    await this.persistAll();
+    const id = this.value.activeId; if (!id) return;
+    await this.persistAll({ requiredId: id });
+    const tab = this.tab(id); if (!tab) return;
     this.patch({ busy: true });
     try {
       const path = await this.invoke<string | null>('export_document', { id: tab.id, text: tab.text });
@@ -83,43 +90,108 @@ export class Workspace {
     try { const doc = await this.invoke<Document | null>(path ? 'open_path' : 'open_document', path ? { path } : {}); if (doc) this.accept(doc); }
     finally { this.patch({ busy: false }); }
   }));
-  openFolder = () => this.report(() => this.serial(async () => {
+  openFolder = (recent?: string) => this.report(() => this.serial(async () => {
     await this.persistAll();
-    const folder = await this.invoke<Folder | null>('open_folder'); if (folder) this.setFolder(folder);
+    const result = await this.invoke<FolderState | null>('open_folder', { recent }); if (result) this.applyFolderState(result);
   }));
-  setFolder = (folder: Folder) => this.patch({ folder, folders: [...this.value.folders.filter(f => f.path !== folder.path), folder] });
+  private applyFolderState(result: FolderState) {
+    const folders = result.roots.map(path => ({ path, entries: [] }));
+    this.patch({ folder: folders[0] ?? null, folders, folderRecents: result.recents });
+  }
   removeFolder = (path: string) => this.report(() => this.serial(async () => {
     await this.invoke('remove_folder', { path });
     this.patch({ folders: this.value.folders.filter(f => f.path !== path), folder: this.value.folder?.path === path ? null : this.value.folder });
   }));
-  private async persist(id: string) {
-    let tab = this.tab(id); if (!tab) return;
-    if (tab.notePending) {
-      const note = tab.note ?? '';
-      await this.invoke('save_note', { id, note });
-      if (this.tab(id)?.note === note) this.update(id, { notePending: false });
-      tab = this.tab(id)!;
+  openFromTree = (path: string) => this.report(() => this.serial(async () => {
+    this.accept(await this.invoke<Document>('explorer_open', { path }));
+  }));
+  createInFolder = (parent: string, name: string, directory: boolean) => this.serial(async () => {
+    const created = await this.invoke<SaveOutcome | null>('explorer_create', { parent, name, directory });
+    if (created) {
+      this.accept(created.document);
+      if (created.warnings.length) this.patch({ notice: created.warnings.join(' ') });
     }
-    if (!['pending', 'error'].includes(tab.recovery)) return;
-    const text = tab.text;
-    try {
-      await this.invoke('checkpoint', { id, text });
-      if (this.tab(id)?.text === text) this.update(id, { recovery: dirty(tab) || tab.recovered ? 'saved' : 'none' });
-    } catch (error) { this.update(id, { recovery: 'error' }); throw error; }
+  });
+  duplicateInFolder = (path: string, name: string) => this.serial(async () => {
+    const copy = await this.invoke<{ path: string; warning?: string | null }>('explorer_duplicate', { path, name });
+    if (copy.warning) this.patch({ notice: copy.warning });
+    return copy.path;
+  });
+  renameInFolder = (path: string, name: string) => this.serial(async () => {
+    await this.persistAll({ requireAll: true });
+    const change = await this.invoke<PathChange>('explorer_rename', { path, name });
+    // Preserve text/note edits received while the native command was pending.
+    for (const moved of change.documents) {
+      const tab = this.tab(moved.id);
+      if (tab) this.update(moved.id, { path: moved.path, title: moved.title,
+        ...(change.warnings.length && (dirty(tab) || tab.recovered) ? { recovery: 'pending' as const } : {}) });
+    }
+    const from = change.from.replaceAll('\\', '/');
+    this.patch({ recents: this.value.recents.map(recent => {
+      const key = recent.path.replaceAll('\\', '/');
+      if (key !== from && !key.startsWith(from + '/')) return recent;
+      const path = change.to + recent.path.slice(change.from.length);
+      return { path, title: path.split(/[\\/]/).at(-1) ?? recent.title };
+    }) });
+    this.applyFolderState(change.folders);
+    if (change.warnings.length) this.patch({ notice: `Cambio aplicado. ${change.warnings.join(' ')}` });
+    return change;
+  });
+  async recycleFromTree(path: string) {
+    const removed = await this.serial(async () => {
+      await this.persistAll({ requireAll: true });
+      return this.invoke<boolean>('explorer_remove', { path });
+    });
+    if (removed) await this.checkExternal();
+    return removed;
   }
-  private async persistAll() {
-    for (const tab of this.value.tabs) await this.persist(tab.id);
+  private async persist(id: string) {
+    const start = this.tab(id); if (!start) return;
+    let noteError: string | undefined;
+    if (start.notePending) {
+      const note = start.note ?? '';
+      try {
+        await this.invoke('save_note', { id, note });
+        if (this.tab(id)?.note === note) this.update(id, { notePending: false });
+      } catch (error) { noteError = String(error); }
+    }
+    const tab = this.tab(id);
+    if (tab && (tab.recovery === 'pending' || tab.recovery === 'error')) {
+      try {
+        await this.invoke('checkpoint', { id, text: tab.text });
+        if (this.tab(id)?.revision === tab.revision) this.update(id, { recovery: dirty(tab) || tab.recovered ? 'saved' : 'none' });
+      } catch (error) {
+        if (this.tab(id)?.revision === tab.revision) this.update(id, { recovery: 'error' });
+        throw noteError === undefined ? error : `Nota: ${noteError}\nRecuperación: ${String(error)}`;
+      }
+    }
+    if (noteError !== undefined) throw `Nota: ${noteError}`;
+  }
+  private async persistAll({ requiredId, requireAll = false }: { requiredId?: string; requireAll?: boolean } = {}) {
+    const failures = new Map<string, string>();
+    for (const tab of this.value.tabs) {
+      try { await this.persist(tab.id); }
+      catch (error) { failures.set(tab.id, `${tab.title}: ${String(error)}`); }
+    }
+    if (failures.size) {
+      const message = [...failures.values()].join('\n');
+      if (requireAll || (requiredId && failures.has(requiredId))) throw message;
+      this.patch({ error: message });
+    }
+    return failures;
   }
   checkpoint = () => {
-    if (!this.checkpointJob) this.checkpointJob = this.report(() => this.serial(async () => {
-      for (const tab of this.value.tabs) await this.persist(tab.id);
-    })).finally(() => { this.checkpointJob = null; });
+    if (!this.checkpointJob) this.checkpointJob = this.report(() => this.serial(() => this.persistAll()))
+      .finally(() => { this.checkpointJob = null; });
     return this.checkpointJob;
   };
+
   private async saveNow(id: string, saveAs: boolean): Promise<boolean> {
+    const start = this.tab(id); if (!start) return false;
+    let recoveryWarnings: string[] = [];
+    if (saveAs || !start.path) recoveryWarnings = [...(await this.persistAll({ requiredId: id })).values()];
+    else if (start.notePending) await this.persist(id);
     const tab = this.tab(id); if (!tab) return false;
-    if (saveAs || !tab.path) await this.persistAll();
-    else if (tab.notePending) await this.persist(id);
     this.patch({ busy: true });
     try {
       const outcome = await this.invoke<SaveOutcome | null>('save_document', { id, text: tab.text, saveAs });
@@ -127,7 +199,8 @@ export class Workspace {
       const doc = outcome.document;
       const current = this.tab(id); if (!current) return false;
       this.update(id, { ...doc, note: current.notePending ? current.note : doc.note, text: current.text, external: false, recovery: current.text !== doc.text ? 'pending' : doc.metadataPending ? 'saved' : 'none' });
-      this.patch({ error: outcome.warnings.length ? outcome.warnings.join('\n') : null });
+      const warnings = [...recoveryWarnings, ...outcome.warnings];
+      this.patch({ error: warnings.length ? warnings.join('\n') : null });
       this.failedAutosaves.delete(id);
       if (doc.path) this.patch({ recents: [{ path: doc.path, title: doc.title }, ...this.value.recents.filter(r => r.path !== doc.path)].slice(0, 15) });
       if (current.text !== doc.text) await this.persist(id);
@@ -151,13 +224,24 @@ export class Workspace {
     })).finally(() => { this.autosaveJob = null; });
     return this.autosaveJob;
   };
-  checkExternal = () => this.report(() => this.serial(async () => {
-    for (const tab of this.value.tabs.filter(t => t.path)) this.update(tab.id, { external: await this.invoke<boolean>('check_external', { id: tab.id }) });
-  }));
+  checkExternal = () => {
+    if (!this.queuedExternalCheck) this.queuedExternalCheck = this.report(() => this.serial(async () => {
+      // Requests can share a scan until it starts. A later request gets one follow-up.
+      this.queuedExternalCheck = null;
+      const failures: string[] = [];
+      for (const tab of this.value.tabs) {
+        if (!tab.path) continue;
+        try { this.update(tab.id, { external: await this.invoke<boolean>('check_external', { id: tab.id }) }); }
+        catch (error) { failures.push(`${tab.title}: ${String(error)}`); }
+      }
+      if (failures.length) this.patch({ error: failures.join('\n') });
+    }));
+    return this.queuedExternalCheck;
+  };
   reload = () => this.report(() => this.serial(async () => {
     const id = this.value.activeId; const tab = id && this.tab(id); if (!tab || !id) return;
     if (dirty(tab) || tab.recovered) {
-      await this.persistAll();
+      await this.persistAll({ requiredId: id });
       const answer = await this.invoke<string>('confirm_discard', { title: tab.title, reload: true }); if (answer !== 'save') return;
     }
     const beforeRead = this.tab(id)?.text;
@@ -168,17 +252,42 @@ export class Workspace {
     if (newerInput) await this.persist(id);
   }));
   private async closeNow(id: string) {
-    await this.persist(id);
-    const tab = this.tab(id); if (!tab) return true;
-    if (dirty(tab) || tab.recovered || tab.metadataPending || (!tab.path && !!tab.note)) {
-      await this.persistAll();
-      const answer = await this.invoke<string>('confirm_discard', { title: tab.title, reload: false });
-      if (answer === 'cancel') return false;
-      if (answer === 'save' && !await this.saveNow(id, false)) return false;
-      if (answer === 'discard' && this.tab(id)?.text !== tab.text) { this.patch({ notice: 'El documento cambió durante el cierre. Revise el texto antes de cerrar otra vez.' }); return false; }
+    const start = this.tab(id); if (!start) return true;
+    let recoveryFailed = false;
+    if (needsCloseConfirmation(start)) {
+      recoveryFailed = (await this.persistAll()).has(id);
+    } else {
+      try { await this.persist(id); }
+      catch (error) {
+        recoveryFailed = true;
+        this.patch({ error: `${start.title}: ${String(error)}` });
+      }
     }
-    await this.persist(id);
-    await this.invoke('close_document', { id });
+    const tab = this.tab(id); if (!tab) return true;
+    let preserveRecovery = false;
+    if (recoveryFailed || needsCloseConfirmation(tab)) {
+      const answer = await this.invoke<string>('confirm_discard', { title: tab.title, reload: false, recoveryFailed });
+      if (answer === 'save') {
+        if (!await this.saveNow(id, false)) return false;
+      } else if (answer === 'discard') {
+        const current = this.tab(id);
+        if (current?.revision !== tab.revision || current?.note !== tab.note) {
+          this.patch({ notice: 'El documento o su nota cambiaron durante el cierre. Revise los cambios antes de cerrar otra vez.' });
+          return false;
+        }
+        preserveRecovery = recoveryFailed;
+      } else { return false; }
+    }
+    if (!preserveRecovery) {
+      const beforeFlush = this.tab(id);
+      await this.persist(id);
+      const afterFlush = this.tab(id);
+      if (afterFlush?.revision !== beforeFlush?.revision || afterFlush?.note !== beforeFlush?.note) {
+        this.patch({ notice: 'El documento o su nota cambiaron durante el cierre. Revise los cambios antes de cerrar otra vez.' });
+        return false;
+      }
+    }
+    await this.invoke('close_document', preserveRecovery ? { id, preserveRecovery } : { id });
     this.failedAutosaves.delete(id);
     const tabs = this.value.tabs.filter(t => t.id !== id);
     this.patch({ tabs, activeId: this.value.activeId === id ? tabs.at(-1)?.id ?? null : this.value.activeId }); return true;
