@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use editor_md_core::{Document, Entry, Recent, Workspace, SaveOutcome, target_hash};
+use editor_md_core::{Document, Recent, Workspace, SaveOutcome, target_hash, supports_document, WRITING_EXTENSIONS, FolderState};
 use serde::Serialize;
 use std::{path::PathBuf, sync::{Arc, Mutex}};
 use tauri::{Emitter, Manager, State};
 mod writing_tools;
+mod explorer_commands;
 
 type Shared = Arc<Mutex<Workspace>>;
 struct Pending(Arc<Mutex<Vec<PathBuf>>>);
@@ -13,7 +14,7 @@ struct StartupWarning(Mutex<Option<String>>);
 fn cli_paths(args: Vec<String>, cwd: &str) -> Vec<PathBuf> {
     args.into_iter().skip(1).filter_map(|arg| {
         let path = PathBuf::from(arg);
-        let supported = path.extension().and_then(|s| s.to_str()).map(|s| matches!(s.to_lowercase().as_str(), "md" | "txt")).unwrap_or(false);
+        let supported = supports_document(&path);
         supported.then(|| if path.is_absolute() { path } else { PathBuf::from(cwd).join(path) })
     }).collect()
 }
@@ -37,7 +38,7 @@ async fn task<T: Send + 'static>(state: &State<'_, Shared>, action: impl FnOnce(
 }
 
 #[derive(Serialize)]
-struct Bootstrap { documents: Vec<Document>, recents: Vec<Recent>, folders: Vec<Folder>, warning: Option<String> }
+struct Bootstrap { documents: Vec<Document>, recents: Vec<Recent>, folders: Vec<Folder>, folder_recents: Vec<PathBuf>, warning: Option<String> }
 
 #[tauri::command]
 async fn bootstrap(state: State<'_, Shared>, pending: State<'_, Pending>, startup: State<'_, StartupWarning>) -> Result<Bootstrap, String> {
@@ -46,8 +47,9 @@ async fn bootstrap(state: State<'_, Shared>, pending: State<'_, Pending>, startu
     task(&state, move |w| {
         let opened = drain_pending(w, &pending)?;
         let warning = match (startup, opened.warning) { (Some(a), Some(b)) => Some(format!("{a}\n{b}")), (a, b) => a.or(b) };
-        let folders = w.folders().into_iter().map(|path| Folder { entries: Vec::new(), path }).collect();
-        Ok(Bootstrap { documents: w.documents.values().cloned().collect(), recents: w.recents.clone(), folders, warning })
+        let state = w.folder_state();
+        let folders = state.roots.into_iter().rev().take(1).map(|path| Folder { entries: Vec::new(), path }).collect();
+        Ok(Bootstrap { documents: w.documents.values().cloned().collect(), recents: w.recents.clone(), folders, folder_recents: state.recents, warning })
     }).await
 }
 #[tauri::command]
@@ -59,7 +61,7 @@ async fn new_document(state: State<'_, Shared>) -> Result<Document, String> { ta
 #[tauri::command]
 async fn open_document(state: State<'_, Shared>) -> Result<Option<Document>, String> {
     task(&state, |w| {
-        match rfd::FileDialog::new().add_filter("Markdown y texto", &["md", "txt"]).pick_file() {
+        match rfd::FileDialog::new().add_filter("Markdown y texto", WRITING_EXTENSIONS).pick_file() {
             Some(path) => w.open(&path).map(Some), None => Ok(None),
         }
     }).await
@@ -67,15 +69,16 @@ async fn open_document(state: State<'_, Shared>) -> Result<Option<Document>, Str
 #[tauri::command]
 async fn open_path(state: State<'_, Shared>, path: PathBuf) -> Result<Document, String> { task(&state, move |w| w.open_authorized(&path)).await }
 #[derive(Serialize)]
-struct Folder { path: PathBuf, entries: Vec<Entry> }
+struct Folder { path: PathBuf, entries: Vec<editor_md_core::Entry> }
 #[tauri::command]
-async fn open_folder(state: State<'_, Shared>) -> Result<Option<Folder>, String> {
-    task(&state, |w| match rfd::FileDialog::new().pick_folder() {
-        Some(path) => { let path = std::fs::canonicalize(path).map_err(|e| e.to_string())?; Ok(Some(Folder { entries: w.set_root(path.clone())?, path })) }, None => Ok(None),
-    }).await
+async fn open_folder(state: State<'_, Shared>, recent: Option<PathBuf>) -> Result<Option<FolderState>, String> {
+    let start = task(&state, move |w| Ok(recent.as_deref().and_then(|p| w.recent_folder(p)))).await?;
+    let mut picker = rfd::AsyncFileDialog::new().set_title("Abrir carpeta");
+    if let Some(start) = start { picker = picker.set_directory(start); }
+    let Some(folder) = picker.pick_folder().await else { return Ok(None) };
+    let path = folder.path().to_path_buf();
+    task(&state, move |w| w.select_folder(&path).map(Some)).await
 }
-#[tauri::command]
-async fn list_folder(state: State<'_, Shared>, path: PathBuf) -> Result<Vec<Entry>, String> { task(&state, move |w| w.list(&path)).await }
 #[tauri::command]
 async fn remove_folder(state: State<'_, Shared>, path: PathBuf) -> Result<(), String> { task(&state, move |w| w.remove_root(&path)).await }
 #[tauri::command]
@@ -126,11 +129,22 @@ async fn check_external(state: State<'_, Shared>, id: String) -> Result<bool, St
 #[tauri::command]
 async fn reload_document(state: State<'_, Shared>, id: String) -> Result<Document, String> { task(&state, move |w| w.reload(&id)).await }
 #[tauri::command]
-async fn close_document(state: State<'_, Shared>, id: String) -> Result<(), String> { task(&state, move |w| w.close(&id)).await }
+async fn close_document(state: State<'_, Shared>, id: String, preserve_recovery: Option<bool>) -> Result<(), String> {
+    task(&state, move |w| {
+        if preserve_recovery.unwrap_or(false) { w.close_preserving_recovery(&id) } else { w.close(&id) }
+    }).await
+}
 #[tauri::command]
-async fn confirm_discard(state: State<'_, Shared>, title: String, reload: bool) -> Result<String, String> {
+async fn confirm_discard(state: State<'_, Shared>, title: String, reload: bool, recovery_failed: Option<bool>) -> Result<String, String> {
     task(&state, move |_| {
-        let result = rfd::MessageDialog::new().set_title("Cambios sin guardar").set_description(format!("{title}\n{}", if reload { "¿Recargar el archivo del disco? Sus cambios se archivarán en recovery." } else { "¿Guardar los cambios antes de cerrar? Sí: guardar. No: descartar. Cancelar: seguir editando." }))
+        let message = if reload {
+            "¿Recargar el archivo del disco? Sus cambios se archivarán en recovery."
+        } else if recovery_failed.unwrap_or(false) {
+            "No se pudo respaldar la edición o la nota más reciente. Sí: intentar guardar. No: descartar los cambios sin respaldar y conservar las copias existentes. Cancelar: volver al documento y conservar los cambios en el editor."
+        } else {
+            "¿Guardar los cambios antes de cerrar? Sí: guardar. No: descartar. Cancelar: seguir editando."
+        };
+        let result = rfd::MessageDialog::new().set_title("Cambios sin guardar").set_description(format!("{title}\n{message}"))
             .set_buttons(if reload { rfd::MessageButtons::YesNo } else { rfd::MessageButtons::YesNoCancel }).show();
         Ok(match result { rfd::MessageDialogResult::Yes => "save", rfd::MessageDialogResult::No => "discard", _ => "cancel" }.into())
     }).await
@@ -147,14 +161,20 @@ fn main() {
             if let Some(window) = app.get_webview_window("main") { let _ = window.unminimize(); let _ = window.show(); let _ = window.set_focus(); }
         }))
         .manage(Pending(pending))
+        .manage(explorer_commands::ListingQueue::default())
         .setup(|app| {
             let data = app.path().app_local_data_dir()?;
             let mut workspace = Workspace::new(data).map_err(std::io::Error::other)?;
-            let warning = workspace.restore().err();
+            let roots_warning = workspace.limit_explorer_to_one_root().err();
+            let warning = match (workspace.restore().err(), roots_warning) {
+                (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                (a,b) => a.or(b),
+            };
             app.manage(StartupWarning(Mutex::new(warning)));
             app.manage(Arc::new(Mutex::new(workspace))); Ok(())
         })
-        .invoke_handler(tauri::generate_handler![bootstrap, open_pending, new_document, open_document, open_path, open_folder, list_folder, remove_folder, save_note, system_fonts, spell_check, save_document, export_document, checkpoint, check_external, reload_document, close_document, confirm_discard])
+        .invoke_handler(tauri::generate_handler![bootstrap, open_pending, new_document, open_document, open_path, open_folder, remove_folder, save_note, system_fonts, spell_check, save_document, export_document, checkpoint, check_external, reload_document, close_document, confirm_discard,
+          explorer_commands::list_folder, explorer_commands::cancel_folder_listing, explorer_commands::explorer_open, explorer_commands::explorer_create, explorer_commands::explorer_duplicate, explorer_commands::explorer_rename, explorer_commands::explorer_reveal, explorer_commands::explorer_remove])
         .run(tauri::generate_context!());
     if let Err(error) = result {
         rfd::MessageDialog::new().set_title("SintaxTrama no pudo iniciarse").set_description(error.to_string()).show();
