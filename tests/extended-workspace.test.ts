@@ -95,3 +95,163 @@ describe('automatic saves, notes and competing operations', () => {
     const closed = calls.findIndex(c => c.command === 'close_document'); expect(calls.slice(closed + 1).some(c => c.command === 'save_document' || c.command === 'checkpoint')).toBe(false);
   });
 });
+
+describe('recovery isolation between documents', () => {
+  const second = { ...base, id: 'b', title: 'Dos.md', path: 'C:/Novela/Dos.md' };
+
+  it('checkpoints B when A fails and retries only the pending recovery', async () => {
+    const { store, calls } = setup([base, second], async (command, args) => {
+      if (command === 'checkpoint' && args.id === 'a') throw 'Recuperación bloqueada';
+    });
+    await store.initialize();
+    store.edit('a', 'Borrador de A');
+    store.edit('b', 'Borrador de B');
+    await store.checkpoint();
+    expect(store.snapshot().tabs.map(tab => tab.recovery)).toEqual(['error', 'saved']);
+    expect(store.snapshot().error).toContain('Uno.md');
+    await store.checkpoint();
+    expect(calls.filter(call => call.command === 'checkpoint').map(call => call.args.id)).toEqual(['a', 'b', 'a']);
+  });
+
+  it('saves the latest text of B as a copy and retains the warning for A', async () => {
+    let notify!: () => void;
+    let fail!: (reason: string) => void;
+    const started = new Promise<void>(resolve => { notify = resolve; });
+    const { store, calls } = setup([base, second], async (command, args) => {
+      if (command === 'checkpoint' && args.id === 'a') {
+        notify();
+        await new Promise<void>((_, reject) => { fail = reject; });
+      }
+      if (command === 'save_document') return {
+        document: { ...second, path: 'C:/Novela/Copia.md', title: 'Copia.md', text: args.text, baseText: args.text },
+        warnings: [],
+      };
+    });
+    await store.initialize();
+    store.edit('a', 'Borrador de A');
+    store.edit('b', 'Primera edición');
+    const saving = store.save(true, 'b');
+    await started;
+    store.edit('b', 'Segunda edición');
+    fail('Recuperación bloqueada');
+    expect(await saving).toBe(true);
+    expect(calls.find(call => call.command === 'save_document')?.args).toMatchObject({ id: 'b', text: 'Segunda edición', saveAs: true });
+    expect(store.snapshot().tabs[0]).toMatchObject({ text: 'Borrador de A', recovery: 'error' });
+    expect(store.snapshot().tabs[1]).toMatchObject({ path: 'C:/Novela/Copia.md', baseText: 'Segunda edición' });
+    expect(store.snapshot().error).toContain('Uno.md');
+  });
+
+  it('backs up other tabs while protecting the target when its own checkpoint fails', async () => {
+    const { store, calls } = setup([base, second], async (command, args) => {
+      if (command === 'checkpoint' && args.id === 'a') throw 'Recuperación bloqueada';
+    });
+    await store.initialize();
+    store.edit('a', 'Borrador de A');
+    store.edit('b', 'Borrador de B');
+    expect(await store.save(true, 'a')).not.toBe(true);
+    expect(calls.some(call => call.command === 'save_document')).toBe(false);
+    expect(store.snapshot().tabs[1].recovery).toBe('saved');
+  });
+
+  it('still checkpoints the manuscript when writing its note fails', async () => {
+    const { store, calls } = setup([base], async command => {
+      if (command === 'save_note') throw 'Nota bloqueada';
+    });
+    await store.initialize();
+    store.editNote('a', 'Pendiente');
+    store.edit('a', 'Borrador');
+    await store.checkpoint();
+    expect(calls.find(call => call.command === 'checkpoint')?.args.text).toBe('Borrador');
+    expect(store.snapshot().tabs[0]).toMatchObject({ notePending: true, recovery: 'saved' });
+    expect(store.snapshot().error).toContain('Nota bloqueada');
+  });
+
+  it('asks before closing a failed recovery and preserves it only on explicit discard', async () => {
+    let choice = 'cancel';
+    const { store, calls } = setup([base, second], async (command, args) => {
+      if (command === 'checkpoint' && args.id === 'a') throw 'Recuperación bloqueada';
+      if (command === 'confirm_discard') return choice;
+    });
+    await store.initialize();
+    store.edit('a', 'Borrador de A');
+    store.edit('b', 'Borrador de B');
+    expect(await store.close('a')).toBe(false);
+    expect(calls.find(call => call.command === 'confirm_discard')?.args.recoveryFailed).toBe(true);
+    expect(calls.some(call => call.command === 'close_document')).toBe(false);
+    choice = 'discard';
+    expect(await store.close('a')).toBe(true);
+    expect(calls.find(call => call.command === 'close_document')?.args).toEqual({ id: 'a', preserveRecovery: true });
+    expect(store.snapshot().tabs).toHaveLength(1);
+    expect(store.snapshot().tabs[0]).toMatchObject({ id: 'b', recovery: 'saved' });
+  });
+
+  it('keeps a tab open if its note changes during a discard confirmation', async () => {
+    let notify!: () => void;
+    let answer!: (value: string) => void;
+    const started = new Promise<void>(resolve => { notify = resolve; });
+    const { store, calls } = setup([base], async command => {
+      if (command === 'confirm_discard') {
+        notify();
+        return new Promise<string>(resolve => { answer = resolve; });
+      }
+    });
+    await store.initialize();
+    store.edit('a', 'Borrador');
+    const closing = store.close('a');
+    await started;
+    store.editNote('a', 'Escrita durante el diálogo');
+    answer('discard');
+    expect(await closing).toBe(false);
+    expect(store.snapshot().tabs[0]).toMatchObject({ note: 'Escrita durante el diálogo', notePending: true });
+    expect(calls.some(call => call.command === 'close_document')).toBe(false);
+  });
+});
+
+describe('external change checks', () => {
+  it('checks each path once for a burst of 50 requests before a scan begins', async () => {
+    const documents = Array.from({ length: 16 }, (_, index) => ({
+      ...base, id: String(index), path: 'C:/Novela/' + index + '.md',
+    }));
+    const { store, calls } = setup(documents, async command => command === 'check_external' ? false : undefined);
+    await store.initialize();
+    await Promise.all(Array.from({ length: 50 }, () => store.checkExternal()));
+    expect(calls.filter(call => call.command === 'check_external')).toHaveLength(16);
+  });
+
+  it('schedules one follow-up when requests arrive during an active scan', async () => {
+    let notify!: () => void;
+    let finish!: () => void;
+    const started = new Promise<void>(resolve => { notify = resolve; });
+    let count = 0;
+    const { store } = setup([base], async command => {
+      if (command !== 'check_external') return;
+      if (++count === 1) {
+        notify();
+        await new Promise<void>(resolve => { finish = resolve; });
+        return false;
+      }
+      return true;
+    });
+    await store.initialize();
+    const first = store.checkExternal();
+    await started;
+    const followUps = Promise.all([store.checkExternal(), store.checkExternal()]);
+    finish();
+    await Promise.all([first, followUps]);
+    expect(count).toBe(2);
+    expect(store.snapshot().tabs[0].external).toBe(true);
+  });
+
+  it('continues checking other paths after an IPC error', async () => {
+    const second = { ...base, id: 'b', title: 'Dos.md', path: 'C:/Novela/Dos.md' };
+    const { store } = setup([base, second], async (command, args) => {
+      if (command !== 'check_external') return;
+      if (args.id === 'a') throw 'Error de comunicación';
+      return true;
+    });
+    await store.initialize();
+    await store.checkExternal();
+    expect(store.snapshot().tabs[1].external).toBe(true);
+    expect(store.snapshot().error).toContain('Uno.md');
+  });
+});

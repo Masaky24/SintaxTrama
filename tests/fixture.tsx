@@ -16,8 +16,25 @@ const invoke: Invoke = async <T,>(command: string, args: Record<string, unknown>
     result = { language: 'es-ES', warning: null, issues: from < 0 ? [] : [{ from, to: from + 7, word: 'ciudadd', suggestions: ['ciudad'] }] };
   }
   else if (command === 'save_note') { const doc = docs.get(args.id as string); if (doc) doc.note = args.note as string; }
-  else if (command === 'open_folder') result = { path: 'C:/Novela', entries: [{ path: 'C:/Novela/Prólogo.md', title: 'Prólogo.md', directory: false }] };
-  else if (command === 'list_folder') result = [{ path: 'C:/Novela/Prólogo.md', title: 'Prólogo.md', directory: false }];
+  else if (command === 'open_folder') result = { roots: ['C:/Novela'], recents: ['C:/Novela'] };
+  else if (command === 'list_folder') {
+    const entries = args.path === 'C:/Novela'
+      ? [{ path: 'C:/Novela/Capítulos', title: 'Capítulos', directory: true, editable: false },
+        { path: 'C:/Novela/Prólogo.md', title: 'Prólogo.md', directory: false, editable: true },
+        ...(args.showAll ? [{ path: 'C:/Novela/datos.json', title: 'datos.json', directory: false, editable: false }] : [])]
+      : args.path === 'C:/Novela/Capítulos'
+        ? [{ path: 'C:/Novela/Capítulos/Acto', title: 'Acto', directory: true, editable: false }]
+        : [{ path: 'C:/Novela/Capítulos/Acto/Final.txt', title: 'Final.txt', directory: false, editable: true }];
+    result = { entries, truncated: false };
+  }
+  else if (command === 'explorer_open') {
+    const path = args.path as string;
+    if (path === sample.path) result = sample;
+    else {
+      const doc = { ...sample, id: 'final', path, title: 'Final.txt', text: 'Última escena', baseText: 'Última escena' };
+      docs.set(doc.id, doc); result = doc;
+    }
+  }
   else if (command === 'new_document') { const doc = { ...sample, id: crypto.randomUUID(), path: null, title: 'Sin título.md', text: '', baseText: '' }; docs.set(doc.id, doc); result = doc; }
   else if (command === 'save_document') { const doc = { ...docs.get(args.id as string)!, text: args.text as string, baseText: args.text as string }; docs.set(doc.id, doc); result = { document: doc, warnings: [] }; }
   else if (command === 'check_external') result = false;

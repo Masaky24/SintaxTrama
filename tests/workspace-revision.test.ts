@@ -33,3 +33,29 @@ it('accepts a renamed session without replacing unsent text, note or history ide
   expect(store.snapshot().tabs).toHaveLength(1);
   expect(store.snapshot().tabs[0]).toMatchObject({ id: 'a', path: 'C:/renamed.md', title: 'renamed.md', text: 'Unsent body', note: 'Unsent note', notePending: true, revision });
 });
+
+it('renames in the explorer without replacing edits made while the disk was busy', async () => {
+  let start!: () => void;
+  let finish!: (value: unknown) => void;
+  const began = new Promise<void>(resolve => { start = resolve; });
+  const response = new Promise(resolve => { finish = resolve; });
+  const checkpointed: string[] = [];
+  const invoke: Invoke = async <T,>(command: string, args?: Record<string, unknown>) => {
+    if (command === 'bootstrap') return { documents: [document], recents: [], warning: null } as T;
+    if (command === 'checkpoint') checkpointed.push(args?.text as string);
+    if (command === 'explorer_rename') { start(); return await response as T; }
+    return undefined as T;
+  };
+  const store = new Workspace(invoke);
+  await store.initialize();
+  store.edit('a', 'Before');
+  const renamed = store.renameInFolder('C:/a.md', 'renamed.md');
+  await began;
+  store.edit('a', 'While renaming');
+  store.editNote('a', 'Keep this');
+  finish({ from: 'C:/a.md', to: 'C:/renamed.md', documents: [{ id: 'a', path: 'C:/renamed.md', title: 'renamed.md' }],
+    folders: { roots: ['C:/'], recents: ['C:/'] }, warnings: [] });
+  await renamed;
+  expect(checkpointed).toEqual(['Before']);
+  expect(store.snapshot().tabs[0]).toMatchObject({ id: 'a', path: 'C:/renamed.md', text: 'While renaming', note: 'Keep this', recovery: 'pending' });
+});
