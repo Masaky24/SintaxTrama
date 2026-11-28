@@ -245,3 +245,54 @@ fn first_save_of_an_untitled_document_creates_the_file_and_clears_recovery() {
     assert_eq!(fs::read(target).unwrap(), b"Nuevo\r\n"); assert_eq!(saved.base_text, "Nuevo\n");
     assert!(!data.join("recovery").join(format!("{}.json", doc.id)).exists());
 }
+
+#[cfg(windows)]
+#[test]
+fn failure_in_one_draft_preserves_existing_recovery_and_allows_another_copy() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempdir().unwrap();
+    let data = dir.path().join("data");
+    let first_path = dir.path().join("primero.md");
+    let second_path = dir.path().join("segundo.md");
+    let copy_path = dir.path().join("copia.md");
+    fs::write(&first_path, "Original de A").unwrap();
+    fs::write(&second_path, "Original de B").unwrap();
+
+    let (first_id, second_id) = {
+        let mut workspace = Workspace::new(data.clone()).unwrap();
+        let first = workspace.open(&first_path).unwrap();
+        let second = workspace.open(&second_path).unwrap();
+        workspace.checkpoint(&first.id, "Borrador previo de A".into()).unwrap();
+        let recovery = data.join("recovery").join(format!("{}.json", first.id));
+        let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&recovery).unwrap();
+
+        assert!(workspace.checkpoint(&first.id, "Borrador nuevo de A".into()).is_err());
+        workspace.checkpoint(&second.id, "Borrador de B".into()).unwrap();
+        workspace.close_preserving_recovery(&first.id).unwrap();
+        assert!(!workspace.documents.contains_key(&first.id));
+        assert!(workspace.open(&first_path).is_err());
+        drop(locked);
+        assert!(recovery.is_file());
+        let reopened = workspace.open(&first_path).unwrap();
+        assert_eq!(reopened.id, first.id);
+        assert_eq!(reopened.text, "Borrador previo de A");
+        assert!(reopened.recovered);
+        workspace.close_preserving_recovery(&reopened.id).unwrap();
+        (first.id, second.id)
+    };
+
+    let mut workspace = Workspace::new(data).unwrap();
+    let drafts = workspace.restore().unwrap();
+    let first = drafts.iter().find(|doc| doc.id == first_id).unwrap();
+    let second = drafts.iter().find(|doc| doc.id == second_id).unwrap();
+    assert_eq!(first.text, "Borrador previo de A");
+    assert_eq!(second.text, "Borrador de B");
+    assert_eq!(second.base_text, "Original de B");
+
+    let outcome = workspace.save(&second_id, second.text.clone(), Some(copy_path.clone()), None).unwrap();
+    assert!(outcome.warnings.is_empty());
+    assert_eq!(fs::read_to_string(copy_path).unwrap(), "Borrador de B");
+    assert_eq!(fs::read_to_string(first_path).unwrap(), "Original de A");
+    assert_eq!(fs::read_to_string(second_path).unwrap(), "Original de B");
+}
